@@ -1,0 +1,185 @@
+---
+- name: Configurar Banco de Dados PostgreSQL
+  hosts: banco
+  become: true
+  vars:
+    db_name: appdb
+    db_user: appuser
+    db_password: apppass123
+
+  tasks:
+    - name: Instalar PostgreSQL e driver Python
+      ansible.builtin.apt:
+        name:
+          - postgresql
+          - postgresql-contrib
+          - python3-psycopg2
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+        lock_timeout: 300
+
+    - name: Localizar arquivo postgresql.conf
+      ansible.builtin.find:
+        paths: /etc/postgresql
+        patterns: postgresql.conf
+        recurse: true
+      register: pg_conf
+
+    - name: Localizar arquivo pg_hba.conf
+      ansible.builtin.find:
+        paths: /etc/postgresql
+        patterns: pg_hba.conf
+        recurse: true
+      register: pg_hba
+
+    - name: Permitir conexoes remotas no postgresql.conf
+      ansible.builtin.lineinfile:
+        path: "{{ pg_conf.files[0].path }}"
+        regexp: "^#?listen_addresses\\s*="
+        line: "listen_addresses = '*'"
+      notify: Reiniciar PostgreSQL
+
+    - name: Liberar sub-rede privada 10.10.20.0/24 no pg_hba.conf
+      ansible.builtin.lineinfile:
+        path: "{{ pg_hba.files[0].path }}"
+        regexp: "^host\\s+all\\s+all\\s+10\\.10\\.20\\.0/24"
+        line: "host all all 10.10.20.0/24 scram-sha-256"
+      notify: Reiniciar PostgreSQL
+
+    - name: Garantir servico PostgreSQL ativo
+      ansible.builtin.systemd:
+        name: postgresql
+        state: started
+        enabled: true
+
+    - name: Criar usuario do banco de dados
+      become_user: postgres
+      community.postgresql.postgresql_user:
+        name: "{{ db_user }}"
+        password: "{{ db_password }}"
+        state: present
+
+    - name: Criar banco de dados da aplicacao
+      become_user: postgres
+      community.postgresql.postgresql_db:
+        name: "{{ db_name }}"
+        owner: "{{ db_user }}"
+        state: present
+
+  handlers:
+    - name: Reiniciar PostgreSQL
+      ansible.builtin.systemd:
+        name: postgresql
+        state: restarted
+
+
+
+- name: Implantar Aplicacao Web Python Flask
+  hosts: aplicacao
+  become: true
+  vars:
+    db_name: appdb
+    db_user: appuser
+    db_password: apppass123
+
+  tasks:
+    - name: Instalar Flask e conector PostgreSQL
+      ansible.builtin.apt:
+        name:
+          - python3-flask
+          - python3-psycopg2
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+        lock_timeout: 300
+
+    - name: Criar diretorio /opt/webapp
+      ansible.builtin.file:
+        path: /opt/webapp
+        state: directory
+        owner: ansible
+        group: ansible
+        mode: "0755"
+
+    - name: Copiar codigo da aplicacao web
+      ansible.builtin.template:
+        src: templates/app.py.j2
+        dest: /opt/webapp/app.py
+        owner: ansible
+        group: ansible
+        mode: "0644"
+      notify: Reiniciar Webapp
+
+    - name: Criar servico systemd para a aplicacao
+      ansible.builtin.template:
+        src: templates/webapp.service.j2
+        dest: /etc/systemd/system/webapp.service
+        mode: "0644"
+      register: unit_file
+      notify: Reiniciar Webapp
+
+    - name: Recarregar daemon do systemd se o servico foi alterado
+      ansible.builtin.systemd:
+        daemon_reload: true
+      when: unit_file.changed
+
+    - name: Iniciar e habilitar servico webapp
+      ansible.builtin.systemd:
+        name: webapp
+        state: started
+        enabled: true
+
+  handlers:
+    - name: Reiniciar Webapp
+      ansible.builtin.systemd:
+        name: webapp
+        state: restarted
+
+
+
+
+- name: Configurar Proxy Reverso Nginx
+  hosts: proxy
+  become: true
+
+  tasks:
+    - name: Instalar Nginx
+      ansible.builtin.apt:
+        name: nginx
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+        lock_timeout: 300
+
+    - name: Remover configuracao default do Nginx
+      ansible.builtin.file:
+        path: /etc/nginx/sites-enabled/default
+        state: absent
+      notify: Reiniciar Nginx
+
+    - name: Configurar virtual host de proxy reverso
+      ansible.builtin.template:
+        src: templates/nginx_proxy.conf.j2
+        dest: /etc/nginx/sites-available/webapp
+        mode: "0644"
+      notify: Reiniciar Nginx
+
+    - name: Habilitar site no Nginx
+      ansible.builtin.file:
+        src: /etc/nginx/sites-available/webapp
+        dest: /etc/nginx/sites-enabled/webapp
+        state: link
+      notify: Reiniciar Nginx
+
+    - name: Garantir servico Nginx ativo
+      ansible.builtin.systemd:
+        name: nginx
+        state: started
+        enabled: true
+
+  handlers:
+    - name: Reiniciar Nginx
+      ansible.builtin.systemd:
+        name: nginx
+        state: restarted

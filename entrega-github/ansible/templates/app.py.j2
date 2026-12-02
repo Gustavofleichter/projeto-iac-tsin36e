@@ -1,0 +1,107 @@
+import socket
+from flask import Flask, request, redirect, render_template_string
+import psycopg2
+
+app = Flask(__name__)
+
+DB_CONFIG = {
+    "host": "{{ hostvars['banco']['ansible_host'] }}",
+    "port": 5432,
+    "dbname": "{{ db_name }}",
+    "user": "{{ db_user }}",
+    "password": "{{ db_password }}"
+}
+
+def get_db_connection():
+    return psycopg2.connect(**DB_CONFIG)
+
+def init_db():
+    conn = get_db_connection()
+    cur = conn.cursor()
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS registros (
+            id SERIAL PRIMARY KEY,
+            mensagem TEXT NOT NULL,
+            criado_em TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+    """)
+    conn.commit()
+    cur.close()
+    conn.close()
+
+{% raw %}
+HTML_PAGE = """
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+    <meta charset="UTF-8">
+    <title>TSIN36E - Projeto Terraform e Ansible</title>
+    <style>
+        body { font-family: sans-serif; max-width: 700px; margin: 40px auto; background: #f5f7fa; }
+        .box { background: #fff; padding: 24px; border-radius: 8px; box-shadow: 0 2px 8px rgba(0,0,0,0.08); }
+        .meta { background: #eef4ff; padding: 12px; border-radius: 6px; margin-bottom: 18px; font-size: 14px; }
+        input[type=text] { width: 74%; padding: 10px; border: 1px solid #ccc; border-radius: 4px; }
+        button { padding: 10px 16px; background: #0d6efd; color: #fff; border: none; border-radius: 4px; cursor: pointer; }
+        table { width: 100%; border-collapse: collapse; margin-top: 20px; }
+        th, td { padding: 10px; border-bottom: 1px solid #e0e0e0; text-align: left; }
+    </style>
+</head>
+<body>
+    <div class="box">
+        <h2>Infraestrutura Provisionada (Day 0 & Day 1)</h2>
+        <div class="meta">
+            <strong>Servidor Backend:</strong> {{ hostname }} (Porta 8080)<br>
+            <strong>Servidor Banco de Dados:</strong> {{ db_host }} (PostgreSQL)<br>
+            <strong>Cabecalho X-Forwarded-For (Proxy Nginx):</strong> {{ proxy_header }}
+        </div>
+        <form method="POST" action="/salvar">
+            <input type="text" name="mensagem" placeholder="Digite um texto para persistir no PostgreSQL..." required>
+            <button type="submit">Salvar</button>
+        </form>
+        <table>
+            <thead><tr><th>ID</th><th>Mensagem Persistida</th><th>Data/Hora</th></tr></thead>
+            <tbody>
+                {% for r in registros %}
+                <tr><td>{{ r[0] }}</td><td>{{ r[1] }}</td><td>{{ r[2] }}</td></tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</body>
+</html>
+"""
+{% endraw %}
+
+@app.route("/", methods=["GET"])
+def index():
+    init_db()
+    conn = get_db_connection()
+    cur = conn.cursor()
+    cur.execute("SELECT id, mensagem, TO_CHAR(criado_em, 'DD/MM/YYYY HH24:MI:SS') FROM registros ORDER BY id DESC;")
+    registros = cur.fetchall()
+    cur.close()
+    conn.close()
+
+    proxy_header = request.headers.get("X-Forwarded-For", "Acesso direto sem Nginx")
+    return render_template_string(
+        HTML_PAGE,
+        hostname=socket.gethostname(),
+        db_host=DB_CONFIG["host"],
+        proxy_header=proxy_header,
+        registros=registros
+    )
+
+@app.route("/salvar", methods=["POST"])
+def salvar():
+    mensagem = request.form.get("mensagem", "").strip()
+    if mensagem:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        cur.execute("INSERT INTO registros (mensagem) VALUES (%s);", (mensagem,))
+        conn.commit()
+        cur.close()
+        conn.close()
+    return redirect("/")
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=8080)
